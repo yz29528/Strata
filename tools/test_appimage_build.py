@@ -35,7 +35,7 @@ class Kit(unittest.TestCase):
         if not BASH:
             self.skipTest("no bash")
         for f in KIT.glob("*.sh"):
-            r = subprocess.run([BASH, "-n", str(f)], capture_output=True, text=True)
+            r = subprocess.run([BASH, "-n", f.name], cwd=str(KIT), capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, "%s: %s" % (f.name, r.stderr))
 
     def test_python_files_parse(self):
