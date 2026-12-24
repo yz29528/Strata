@@ -315,7 +315,7 @@ class StartScreen(Base):
 
     def body(self) -> ComposeResult:
         yield Static("", id="intro", markup=False)
-        yield Menu([("", 34), ("", 14), ("", 8), ("", 14), ("", 16)], id="menu")
+        yield Menu([("", 34), ("", 14), ("", 8), ("", 14), ("", 16)], glyphs=self.g, id="menu")
 
     def on_mount(self) -> None:
         self.reload()
@@ -495,11 +495,12 @@ class ConfirmScreen(ModalScreen):
 
     def compose(self) -> ComposeResult:
         pal = LIGHT if self.app.has_class("theme-light") else DARK          # the monitor's light theme reaches its pop-ups
+        glyphs = getattr(getattr(self.app, "ctx", None), "glyphs", None) or getattr(self.app, "glyphs", None)
         with Vertical(id="dialog"):
             yield Static(Text(self.question, style=f"bold {pal.accent}"), markup=False)
             yield Static(Text(self.detail, style=pal.mute), markup=False)
             yield Static("", markup=False)
-            yield Menu(id="confirm-menu", palette=pal)
+            yield Menu(id="confirm-menu", glyphs=glyphs, palette=pal)
             yield Static(Text("Up/Down choose   Enter confirm   Esc cancel", style=pal.mute), markup=False)
 
     def on_mount(self) -> None:
@@ -544,7 +545,7 @@ class ModelScreen(Base):
 
     def body(self) -> ComposeResult:
         yield Static("", id="question", markup=False)
-        yield Menu(id="menu", wrap_last=False)               # S2: a verdict that does not fit ends with an ellipsis (the full sentence is under the list)
+        yield Menu(glyphs=self.g, id="menu", wrap_last=False)               # S2: a verdict that does not fit ends with an ellipsis (the full sentence is under the list)
         yield Input(placeholder="Folder with the model files, or one .gguf or .strata file", id="own", classes="field", disabled=True)
         yield Input(placeholder="Display name for your build", id="label", classes="field", disabled=True)
 
@@ -967,7 +968,7 @@ class CardsScreen(Base):
     def body(self) -> ComposeResult:
         yield Static(Text("Which graphics cards should it use?", style=f"bold {ACCENT}"), markup=False)
         yield Static("", id="reco", markup=False)
-        yield Menu([("", 0)], id="menu")
+        yield Menu([("", 0)], glyphs=self.g, id="menu")
         yield Static("", id="cardnotes", markup=False)
 
     def model_memory(self) -> float:
@@ -1241,7 +1242,7 @@ class ContextScreen(Base):
 
     def body(self) -> ComposeResult:
         yield Static(Text("How much text should it remember at once?", style=f"bold {ACCENT}"), markup=False)
-        yield Menu([("", 7), ("", 24), ("", 12), ("", 0)], id="menu")
+        yield Menu([("", 7), ("", 24), ("", 12), ("", 0)], glyphs=self.g, id="menu")
         yield Static("", id="kvline", markup=False)
         yield Input(placeholder="a size like 100k, or a number of tokens", id="custom", classes="field", disabled=True)
 
@@ -1419,7 +1420,7 @@ class PicturesScreen(Base):
 
     def body(self) -> ComposeResult:
         yield Static(Text("Should the model read pictures?", style=f"bold {ACCENT}"), markup=False)
-        yield Menu(id="menu")
+        yield Menu(glyphs=self.g, id="menu")
 
     def row(self):
         s = self.ctx.settings
@@ -1538,7 +1539,7 @@ class DraftingScreen(Base):
 
     def body(self) -> ComposeResult:
         yield Static(Text("How should the model guess ahead?", style=f"bold {ACCENT}"), markup=False)
-        yield Menu(id="menu")
+        yield Menu(glyphs=self.g, id="menu")
 
     def on_mount(self) -> None:
         s = self.ctx.settings
@@ -1591,7 +1592,7 @@ class ParallelScreen(Base):
 
     def body(self) -> ComposeResult:
         yield Static(Text("How many requests at the same time?", style=f"bold {ACCENT}"), markup=False)
-        yield Menu(id="menu")
+        yield Menu(glyphs=self.g, id="menu")
 
     def shared_room(self) -> dict | None:
         """S3: on a chip whose memory is the computer's own (a Mac, Strix Halo) there is no card size to count, so the figure is the shared memory the model
@@ -1694,7 +1695,7 @@ class TuningScreen(Base):
 
     def body(self) -> ComposeResult:
         yield Static(Text("Tune for the best speed on this computer?", style=f"bold {ACCENT}"), markup=False)
-        yield Menu([("", 12), ("", 22), ("", 0)], id="menu")
+        yield Menu([("", 12), ("", 22), ("", 0)], glyphs=self.g, id="menu")
         yield Static("", id="allowline", markup=False)
 
     def on_mount(self) -> None:
@@ -1746,7 +1747,7 @@ class AdvancedScreen(Base):
 
     def body(self) -> ComposeResult:
         yield Static("", id="advhead", markup=False)
-        yield Menu([("Setting", 26), ("Default", 11), ("Tuned", 13), ("Yours", 10), ("What it does", 0)], id="menu", window=8, wrap_last=False)   # S2: one line per setting; the selected one's full text is under the table
+        yield Menu([("Setting", 26), ("Default", 11), ("Tuned", 13), ("Yours", 10), ("What it does", 0)], glyphs=self.g, id="menu", window=8, wrap_last=False)   # S2: one line per setting; the selected one's full text is under the table
         with VerticalScroll(id="cmdbox"):                    # the long command has its own scroll area (Tab, then the arrows) instead of running off the screen
             yield Static("", id="cmdline", markup=False)
         yield Input(id="edit", classes="field", disabled=True)
@@ -2012,7 +2013,7 @@ class AccessScreen(Base):
 
     def body(self) -> ComposeResult:
         yield Static(Text("Who can use it?", style=f"bold {ACCENT}"), markup=False)
-        yield Menu([("", 22), ("", 46), ("", 0)], id="menu")
+        yield Menu([("", 22), ("", 46), ("", 0)], glyphs=self.g, id="menu")
         yield Static("", id="portkey", markup=False)
         yield Input(id="portfield", classes="field", disabled=True)
 
@@ -2221,7 +2222,7 @@ class SaveScreen(Base):
     def body(self) -> ComposeResult:
         yield Static("", id="summary", markup=False)
         yield Input(id="name", classes="field open always")
-        yield Menu(id="menu")
+        yield Menu(glyphs=self.g, id="menu")
 
     def on_mount(self) -> None:
         s = self.ctx.settings

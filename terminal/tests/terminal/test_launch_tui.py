@@ -1105,5 +1105,36 @@ class NarrowTerminal(Base):
         asyncio.run(go())
 
 
+class MenuGlyphsTests(Base):
+    def test_menus_follow_ctx_glyphs_regardless_of_unicode_ok(self):
+        for use_unicode, probed, cursor in ((True, False, "\u203a "), (False, True, "> ")):
+            with self.subTest(use_unicode=use_unicode), \
+                    mock.patch("strata_cli.launch.widgets.unicode_ok", return_value=probed):
+                ctx = make_ctx()
+                ctx.glyphs = Glyphs(use_unicode)
+
+                async def case(app, pilot, c):
+                    self.assertIs(app.screen.menu().g, c.glyphs)
+                    self.assertIn(cursor + "Set up from the beginning", text_of(app))
+                    await press(pilot, "enter")
+                    self.assertIs(app.screen.menu().g, c.glyphs)
+                    self.assertIn(cursor, text_of(app))
+                self.run_app(case, ctx=ctx)
+
+    def test_confirm_dialog_menu_follows_ctx_glyphs(self):
+        store.save(S.LaunchSettings(name="TestPreset", family="qwen", model="IQ3_XXS", context=32768))
+        for use_unicode, probed, cursor in ((True, False, "\u203a "), (False, True, "> ")):
+            with self.subTest(use_unicode=use_unicode), \
+                    mock.patch("strata_cli.launch.widgets.unicode_ok", return_value=probed):
+                ctx = make_ctx()
+                ctx.glyphs = Glyphs(use_unicode)
+
+                async def case(app, pilot, c):
+                    await press(pilot, "d")
+                    self.assertIn(cursor + "Delete it", text_of(app))
+                    await press(pilot, "escape")
+                self.run_app(case, ctx=ctx)
+
+
 if __name__ == "__main__":
     unittest.main()
