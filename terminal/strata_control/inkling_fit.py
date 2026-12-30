@@ -535,16 +535,17 @@ def compute_unified(build: str, pool_gib: float, ctx: int | None = None, vision:
         fp8_kv = auto_fp8_kv(None, ctx, parallel, backend=backend)
     elif _full_ctx_slots(backend):
         fp8_kv = False
-    room = max(
-        0.0,
+    raw_room = (
         float(pool_gib or 0.0) * GIB_TO_GB
         - UMA_RESERVE_GB
         - dspark_gb(ctx, enabled=dspark, parallel=parallel, backend=backend)
         - kv_cache_gb(ctx, parallel, fp8_kv=fp8_kv, backend=backend)
-        - (VISION_GB if vision else 0.0),
+        - (VISION_GB if vision else 0.0)
     )
+    room = max(0.0, raw_room)
     held = min(need_total, room)
     on_ssd = max(0.0, need_total - held)
+    kv_fits = (raw_room - info["dense_gb"] - extra_dspark) >= 0.0
     return {
         "vram_gb": round(held, 2),
         "ram_gb": 0.0,
@@ -553,6 +554,7 @@ def compute_unified(build: str, pool_gib: float, ctx: int | None = None, vision:
         "kv_dtype": "fp8" if fp8_kv else "fp16",
         "kv_offload": "off",
         "full_vram": on_ssd <= 0.05,
+        "kv_fits": kv_fits,
     }
 
 

@@ -154,6 +154,46 @@ class LargestParallel(unittest.TestCase):
         self.assertLess(sycl["vram_gb"], plain["vram_gb"])      # the same pool holds less of the model when every slot has its full-context K/V
         self.assertGreater(sycl["ssd_gb"], plain["ssd_gb"])
 
+    def test_unified_memory_rejects_parallel_that_exceeds_the_pool(self):
+        # 8 GiB UMA cannot hold SQ-20's dense weights + KV at 128K for 64 slots (or even 1 slot)
+        placed = F.compute_unified("SQ-20", 8.0, 131072, parallel=64)
+        self.assertFalse(placed["kv_fits"])
+        small = F.max_parallel("SQ-20", None, 8.0, unified=True, ctx=131072, requested=64)
+        self.assertFalse(small["fits"])
+        self.assertEqual(small["max_parallel"], 0)
+        self.assertLess(small["max_parallel"], F.MAX_PARALLEL)
+
+        # 16 GiB Mac fits 1 slot at 128K (experts stream from SSD), not 64 slots
+        mac16 = F.max_parallel("SQ-10", None, 16.0, unified=True, ctx=131072, requested=64, backend="metal")
+        self.assertFalse(mac16["fits"])
+        self.assertGreaterEqual(mac16["max_parallel"], 1)
+        self.assertLess(mac16["max_parallel"], F.MAX_PARALLEL)
+        self.assertTrue(F.parallel_fits("SQ-10", None, 16.0, True, 131072, mac16["max_parallel"], backend="metal"))
+        self.assertFalse(F.parallel_fits("SQ-10", None, 16.0, True, 131072, mac16["max_parallel"] + 1, backend="metal"))
+
+        # 24 GiB UMA on SYCL cannot fit 32 full-context FP16 slots at 32K
+        sycl = F.max_parallel("SQ-10", None, 24.0, unified=True, ctx=32768, requested=32, backend="sycl")
+        self.assertFalse(sycl["fits"])
+        self.assertLess(sycl["max_parallel"], 32)
+
+    def test_unified_memory_allows_parallel_when_the_pool_has_room(self):
+        placed = F.compute_unified("SQ-20", 64.0, 131072, parallel=64)
+        self.assertTrue(placed["kv_fits"])
+        big = F.max_parallel("SQ-20", None, 64.0, unified=True, ctx=131072, requested=64)
+        self.assertTrue(big["fits"])
+        self.assertEqual(big["max_parallel"], F.MAX_PARALLEL)
+
+    def test_16gb_mac_single_slot_128k_keeps_kv_fits_and_does_not_step_down(self):
+        placed = F.compute_unified("SQ-10", 16.0, 131072, parallel=1, backend="metal")
+        self.assertTrue(placed["kv_fits"])
+        self.assertGreater(placed["ssd_gb"], 0.05)
+        dc = F.default_context("SQ-10", None, 16.0, unified=True, backend="metal")
+        self.assertEqual((dc["context"], dc["stepped"], dc["slow"]), (131072, False, True))
+        # By contrast, an 8 GiB UMA pool cannot fit SQ-10's dense weights + 128K FP16 KV and steps down cleanly
+        small_dc = F.default_context("SQ-10", None, 8.0, unified=True, backend="metal")
+        self.assertTrue(small_dc["stepped"])
+        self.assertLess(small_dc["context"], 131072)
+
 
 if __name__ == "__main__":
     unittest.main()
