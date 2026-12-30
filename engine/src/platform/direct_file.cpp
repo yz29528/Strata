@@ -88,6 +88,7 @@ struct DirectFile::Impl {
     std::vector<Req*> all_reqs;
     std::deque<Completion> immediate;   // requests that completed without a port packet (EOF) or failed
     std::deque<Pending> queue;          // submitted, not yet issued
+    size_t inflight = 0;                // ReadFile requests whose IOCP completion packet has not yet been dequeued
     std::condition_variable cv;
     bool stop = false;
     std::vector<std::thread> pool;
@@ -108,6 +109,7 @@ struct DirectFile::Impl {
         {
             std::lock_guard<std::mutex> lk(mu);
             r = take();
+            ++inflight;
         }
         std::memset(&r->ov, 0, sizeof r->ov);
         r->ov.Offset = (DWORD) (p.offset & 0xFFFFFFFFull);
@@ -117,6 +119,7 @@ struct DirectFile::Impl {
             const DWORD e = GetLastError();
             if (e != ERROR_IO_PENDING) {
                 std::lock_guard<std::mutex> lk(mu);
+                if (inflight > 0) --inflight;
                 free_reqs.push_back(r);
                 // at or past end of file: a zero-byte completion; anything else: a failed one
                 immediate.push_back(Completion{p.tag, 0, e == ERROR_HANDLE_EOF});
@@ -129,7 +132,7 @@ struct DirectFile::Impl {
         std::unique_lock<std::mutex> lk(mu);
         for (;;) {
             cv.wait(lk, [&] { return stop || !queue.empty(); });
-            if (stop && queue.empty()) return;
+            if (stop) return;
             const Pending p = queue.front();
             queue.pop_front();
             lk.unlock();
@@ -142,6 +145,7 @@ struct DirectFile::Impl {
         {
             std::lock_guard<std::mutex> lk(mu);
             stop = true;
+            queue.clear();
         }
         cv.notify_all();
         for (std::thread& t : pool) t.join();
@@ -225,14 +229,42 @@ bool DirectFile::open(const std::string& path, std::string& err) {
 
 void DirectFile::close() {
     impl_->stop_pool();
-    if (impl_->port != nullptr) CloseHandle(impl_->port);
+    // Cancel and drain every in-flight overlapped ReadFile before closing handles or deleting Req* in ~DirectFile().
+    if (impl_->file != INVALID_HANDLE_VALUE && impl_->port != nullptr) {
+        size_t pending = 0;
+        {
+            std::lock_guard<std::mutex> lk(impl_->mu);
+            pending = impl_->inflight;
+        }
+        if (pending > 0) {
+            CancelIoEx(impl_->file, nullptr);
+            OVERLAPPED_ENTRY entries[64];
+            while (pending > 0) {
+                ULONG got = 0;
+                if (!GetQueuedCompletionStatusEx(impl_->port, entries, 64, &got, INFINITE, FALSE)) break;
+                std::lock_guard<std::mutex> lk(impl_->mu);
+                for (ULONG i = 0; i < got; ++i) {
+                    if (entries[i].lpOverlapped == nullptr) continue;
+                    Req* r = (Req*) entries[i].lpOverlapped;
+                    impl_->free_reqs.push_back(r);
+                    if (impl_->inflight > 0) --impl_->inflight;
+                }
+                pending = impl_->inflight;
+            }
+        }
+    }
     if (impl_->file != INVALID_HANDLE_VALUE) CloseHandle(impl_->file);
+    if (impl_->port != nullptr) CloseHandle(impl_->port);
     impl_->port = nullptr;
     impl_->file = INVALID_HANDLE_VALUE;
     impl_->size = 0;
     impl_->sector_align = alignment();
-    impl_->immediate.clear();
-    impl_->queue.clear();
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        impl_->immediate.clear();
+        impl_->queue.clear();
+        impl_->inflight = 0;
+    }
 }
 
 bool DirectFile::is_open() const { return impl_->file != INVALID_HANDLE_VALUE; }
@@ -255,6 +287,7 @@ bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t
 }
 
 int DirectFile::wait(Completion* out, int max, int timeout_ms) {
+    if (max <= 0) return 0;
     int n = 0;
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
@@ -263,7 +296,7 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
             impl_->immediate.pop_front();
         }
     }
-    if (n == max || !is_open()) return n;
+    if (n >= max || !is_open()) return n;
     OVERLAPPED_ENTRY entries[64];
     const ULONG want = (ULONG) (max - n < 64 ? max - n : 64);
     ULONG got = 0;
@@ -286,8 +319,10 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
         c.bytes = entries[i].dwNumberOfBytesTransferred;
         // STATUS_END_OF_FILE (0xC0000011) is a legal short read at the table's last page.
         c.ok = status == 0 || status == 0xC0000011u;
-        out[n++] = c;
+        if (n < max) out[n++] = c;
+        else impl_->immediate.push_back(c);
         impl_->free_reqs.push_back(r);
+        if (impl_->inflight > 0) --impl_->inflight;
     }
     return n;
 }
