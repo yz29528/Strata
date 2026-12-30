@@ -301,6 +301,85 @@ class RouteChoice(unittest.TestCase):
         self.assertEqual(list(engine.generate([1, 2], 1, {}, cancel)), [7])
         self.assertEqual(selected, [1])
 
+    def test_concurrent_heal_restarts_a_dead_replica_once(self):
+        import serve.replicas as rp
+
+        first_in_check = threading.Event()
+        release_first = threading.Event()
+        overlap_seen = threading.Event()
+        restart_started = threading.Event()
+        restart_finish = threading.Event()
+        state_lock = threading.Lock()
+        check_entries = [0]
+        restart_calls = [0]
+        active_restarts = [0]
+        max_concurrent = [0]
+
+        class SlowFloat(float):
+            def __lt__(self, other):
+                with state_lock:
+                    check_entries[0] += 1
+                    n = check_entries[0]
+                if n == 1:
+                    first_in_check.set()
+                    release_first.wait(timeout=2)
+                else:
+                    overlap_seen.set()
+                    release_first.set()
+                return super().__lt__(other)
+
+        class DeadEngine(FakeEngine):
+            def __init__(self):
+                super().__init__()
+                self.up = False
+
+            def restart(self):
+                with state_lock:
+                    restart_calls[0] += 1
+                    active_restarts[0] += 1
+                    max_concurrent[0] = max(max_concurrent[0], active_restarts[0])
+                restart_started.set()
+                restart_finish.wait(timeout=2)
+                with state_lock:
+                    active_restarts[0] -= 1
+
+        dead, live = DeadEngine(), FakeEngine()
+        engine = ReplicaEngine([dead, live])
+        orig_monotonic = rp.time.monotonic
+        with mock.patch.object(rp.time, "monotonic", side_effect=lambda: SlowFloat(orig_monotonic())):
+            t1 = threading.Thread(target=engine.route, args=([1, 2, 3],))
+            t2 = threading.Thread(target=engine.route, args=([4, 5, 6],))
+            t1.start()
+            self.assertTrue(first_in_check.wait(timeout=2))
+            t2.start()
+            overlap_seen.wait(timeout=0.05)
+            release_first.set()
+            t1.join(timeout=2)
+            t2.join(timeout=2)
+            self.assertFalse(t1.is_alive())
+            self.assertFalse(t2.is_alive())
+        self.assertTrue(restart_started.wait(timeout=2))
+        self.assertTrue(engine.healing[0])
+        restart_finish.set()
+        deadline = time.monotonic() + 2.0
+        while engine.healing.get(0) and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertFalse(overlap_seen.is_set())
+        self.assertEqual(restart_calls[0], 1)
+        self.assertEqual(max_concurrent[0], 1)
+        self.assertFalse(engine.healing[0])
+
+    def test_heal_clears_healing_flag_if_thread_start_fails(self):
+        import serve.replicas as rp
+
+        dead, live = FakeEngine(), FakeEngine()
+        dead.up = False
+        engine = ReplicaEngine([dead, live])
+        with mock.patch.object(rp.threading.Thread, "start", side_effect=RuntimeError("cannot start")):
+            with self.assertRaises(RuntimeError):
+                engine.heal()
+        self.assertFalse(engine.healing[0])
+
 
 class ReusedRouting(unittest.TestCase):
     """live.reused is read from the replica that serves the request, never from a finished request's stale value."""

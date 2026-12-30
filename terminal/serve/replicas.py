@@ -632,15 +632,19 @@ class ReplicaEngine:
 
     def heal(self) -> None:
         """Start a replica that died again, in the background (the others keep serving)."""
-        now = time.monotonic()
-        for k, e in enumerate(self.engines):
-            if e.alive() or getattr(e, "unloaded", False) or getattr(e, "starting", False) or self.healing.get(k):
-                continue
-            if now < self.heal_at[k]:
-                continue
-            self.heal_at[k] = now + HEAL_COOLDOWN_S
-            self.healing[k] = True
+        to_start: list[int] = []
+        with self.lock:
+            now = time.monotonic()
+            for k, e in enumerate(self.engines):
+                if e.alive() or getattr(e, "unloaded", False) or getattr(e, "starting", False) or self.healing.get(k):
+                    continue
+                if now < self.heal_at[k]:
+                    continue
+                self.heal_at[k] = now + HEAL_COOLDOWN_S
+                self.healing[k] = True
+                to_start.append(k)
 
+        for idx, k in enumerate(to_start):
             def run(k=k):
                 try:
                     print(f"[strata] replica {k} had stopped; starting it again", flush=True)
@@ -650,8 +654,15 @@ class ReplicaEngine:
                 except BaseException as x:       # noqa: BLE001
                     print(f"[strata] replica {k} did not start again: {x}", flush=True)
                 finally:
-                    self.healing[k] = False
-            threading.Thread(target=run, daemon=True).start()
+                    with self.lock:
+                        self.healing[k] = False
+            try:
+                threading.Thread(target=run, daemon=True).start()
+            except BaseException:
+                with self.lock:
+                    for rem in to_start[idx:]:
+                        self.healing[rem] = False
+                raise
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         # imported here: serve.server imports this module
