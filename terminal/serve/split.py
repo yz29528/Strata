@@ -373,10 +373,13 @@ class SplitEngine:
                 box["e"] = e
         th = threading.Thread(target=run, daemon=True)
         th.start()
-        while th.is_alive():
-            th.join(HEARTBEAT_S)
-            if th.is_alive():
-                yield None
+        try:
+            while th.is_alive():
+                th.join(HEARTBEAT_S)
+                if th.is_alive():
+                    yield None
+        finally:
+            th.join()
         if "e" in box:
             raise box["e"]
         return box.get("r")
@@ -393,13 +396,22 @@ class SplitEngine:
         t0 = time.monotonic()
         self.__dict__["cur"] = P
         try:
+            pgen = None
             try:
-                for _ in P.generate(ids, 0, {}, cancel, prefill_only=True):
+                pgen = P.generate(ids, 0, {}, cancel, prefill_only=True)
+                for _ in pgen:
                     yield None
             except (EngineDied, ValueError) as e:
                 self.say(f"[strata] split: the prefill engine failed ({e}); the decode engine reads the prompt itself")
                 self.heal()
                 return
+            finally:
+                if pgen is not None:
+                    try:
+                        pgen.close()
+                    except EngineDied as e:
+                        self.say(f"[strata] split: the prefill engine failed while stopping ({e})")
+                        self.heal()
             if cancel.is_set():
                 return
             p_last = dict(P.last or {})
@@ -407,7 +419,10 @@ class SplitEngine:
             rec["p_last"] = p_last
             try:
                 saved = yield from self._wait(lambda: P.session_file("save", path))
+                if cancel.is_set():
+                    return
                 self.__dict__["cur"] = D
+                self.__dict__["held"] = []
                 restored = yield from self._wait(lambda: D.session_file("restore", path))
             except SessionRefused as e:
                 self.say(f"[strata] split: the session file was refused ({e}); the decode engine reads the prompt itself")
@@ -439,11 +454,14 @@ class SplitEngine:
         st["requests"] += 1
         rec: dict = {}
         use, need = (False, 0) if embeddings is not None else self.wants_handover(ids)
+        if not self.prefill.alive():
+            self.heal()
         if not use:
-            st["short"] += 1
+            if embeddings is None and need >= max(1, self.min_tokens):
+                st["fallbacks"] += 1
+            else:
+                st["short"] += 1
         if use:
-            if not self.prefill.alive():
-                self.heal()
             yield from self._hand_over(ids, cancel, rec)
             if cancel.is_set():
                 self.__dict__["held"] = []
@@ -460,6 +478,7 @@ class SplitEngine:
         self.__dict__["cur"] = D
         produced: list[int] = []
         ok = False
+        gen = None
         try:
             gen = D.generate(ids, max_new, sampling, cancel, embeddings=embeddings) if embeddings is not None \
                 else D.generate(ids, max_new, sampling, cancel)
@@ -469,9 +488,13 @@ class SplitEngine:
                 yield t
             ok = True
         finally:
-            self.__dict__["held"] = (ids + produced) if ok else []
-            if rec.get("ok") and ok:
-                self._account(ids, rec)
+            try:
+                if gen is not None:
+                    gen.close()
+            finally:
+                self.__dict__["held"] = (ids + produced) if ok else []
+                if rec.get("ok") and ok:
+                    self._account(ids, rec)
 
     def _account(self, ids, rec: dict) -> None:
         """The figures of the engine's last DONE, as the whole request: the prefill engine's read, the file steps and the

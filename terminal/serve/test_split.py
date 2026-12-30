@@ -6,7 +6,7 @@ import threading
 import unittest
 
 from serve import split as sp
-from serve.server import EngineDied, SessionRefused
+from serve.server import EngineDied, EngineSilent, SessionRefused
 from serve.split import SplitConfigError, SplitEngine, check_cfg, common_prefix, role_cfg, split_spec
 
 
@@ -272,6 +272,152 @@ class Handover(unittest.TestCase):
         self.assertEqual(self.e.reused, 400)                        # the prompt is read on the prefill card
         self.e.__dict__["cur"] = self.d
         self.assertEqual(self.e.reused, 7)                          # on the decode side: that engine's count
+
+    def test_a_dead_prefill_engine_triggers_heal(self):
+        self.p.up = False
+        healed = []
+        self.e.heal = lambda: healed.append(True)
+        out = self.run_one(list(range(500)))
+        self.assertEqual(out, [100, 101, 102])
+        self.assertEqual(len(healed), 1)
+        self.assertEqual(self.e.stats["fallbacks"], 1)
+        self.assertEqual(self.e.stats["short"], 0)
+        self.run_one(list(range(50)))
+        self.assertEqual(len(healed), 2)
+        self.assertEqual(self.e.stats["short"], 1)
+
+    def test_closing_generate_closes_decode_generator_and_propagates_silent(self):
+        class SilentOnStop(FakeEngine):
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
+                try:
+                    yield 100
+                    yield 101
+                finally:
+                    raise EngineSilent("STOP not acknowledged")
+
+        e = SplitEngine(self.p, SilentOnStop("d"), min_tokens=100, work_dir=self.dir, say=self.said.append)
+        outer = e.generate(list(range(50)), 5, {}, self.cancel)
+        self.assertEqual(next(outer), 100)
+        with self.assertRaises(EngineSilent):
+            outer.close()
+        self.assertEqual(e.held, [])
+
+        events = []
+
+        class TrackingDecode(FakeEngine):
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
+                events.append(("start", len(ids)))
+                try:
+                    yield 100
+                    yield 101
+                finally:
+                    events.append(("close", len(ids)))
+
+        e2 = SplitEngine(self.p, TrackingDecode("d"), min_tokens=100, work_dir=self.dir, say=self.said.append)
+        outer2 = e2.generate(list(range(50)), 5, {}, self.cancel)
+        self.assertEqual(next(outer2), 100)
+        saved_exc = None
+        try:
+            outer2.throw(RuntimeError("upstream error"))
+        except RuntimeError as ex:
+            saved_exc = ex                                          # traceback retains outer2's frame
+        self.assertEqual(events, [("start", 50), ("close", 50)])
+        del saved_exc
+
+    def test_closing_during_prefill_closes_prefill_generator(self):
+        closed = []
+
+        class SilentPrefill(FakeEngine):
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
+                try:
+                    yield None
+                    yield None
+                finally:
+                    closed.append(True)
+                    raise EngineSilent("prefill STOP not acknowledged")
+
+        e = SplitEngine(SilentPrefill("p"), self.d, min_tokens=10, work_dir=self.dir, say=self.said.append)
+        healed = []
+        e.heal = lambda: healed.append(True)
+        outer = e.generate(list(range(50)), 5, {}, self.cancel)
+        self.assertIsNone(next(outer))
+        outer.close()
+        self.assertEqual(closed, [True])
+        self.assertEqual(healed, [True])
+        self.assertIs(e.cur, self.d)
+
+    def test_disconnect_during_save_waits_before_unlinking_file(self):
+        entered, allow_finish, finished = threading.Event(), threading.Event(), threading.Event()
+        orig_sf = self.p.session_file
+
+        def slow_save(action, path):
+            if action == "save":
+                entered.set()
+                allow_finish.wait(timeout=5.0)
+                res = orig_sf(action, path)
+                finished.set()
+                return res
+            return orig_sf(action, path)
+
+        self.p.session_file = slow_save
+        orig_hb = sp.HEARTBEAT_S
+        sp.HEARTBEAT_S = 0.02
+        try:
+            outer = self.e.generate(list(range(500)), 5, {}, self.cancel)
+            self.assertIsNone(next(outer))                          # prefill heartbeat
+            self.assertIsNone(next(outer))                          # _wait(save) heartbeat
+            self.assertTrue(entered.is_set())
+            close_done = threading.Event()
+            closer = threading.Thread(target=lambda: (outer.close(), close_done.set()))
+            closer.start()
+            self.assertFalse(close_done.wait(timeout=0.1))          # close() waits for SAVE thread
+            allow_finish.set()
+            closer.join(timeout=5.0)
+            self.assertTrue(finished.is_set())
+            self.assertTrue(close_done.is_set())
+            self.assertEqual(os.listdir(self.dir), [])              # session file unlinked after SAVE completed
+        finally:
+            allow_finish.set()
+            sp.HEARTBEAT_S = orig_hb
+
+    def test_disconnect_during_restore_waits_before_unlinking_file(self):
+        entered, allow_finish, finished = threading.Event(), threading.Event(), threading.Event()
+        saw_file = []
+        orig_sf = self.d.session_file
+
+        def slow_restore(action, path):
+            if action == "restore":
+                entered.set()
+                allow_finish.wait(timeout=5.0)
+                saw_file.append(os.path.exists(path))
+                res = orig_sf(action, path)
+                finished.set()
+                return res
+            return orig_sf(action, path)
+
+        self.d.session_file = slow_restore
+        self.e.__dict__["held"] = [1, 2, 3]
+        orig_hb = sp.HEARTBEAT_S
+        sp.HEARTBEAT_S = 0.02
+        try:
+            outer = self.e.generate(list(range(500)), 5, {}, self.cancel)
+            self.assertIsNone(next(outer))                          # prefill heartbeat
+            self.assertIsNone(next(outer))                          # _wait(restore) heartbeat
+            self.assertTrue(entered.is_set())
+            close_done = threading.Event()
+            closer = threading.Thread(target=lambda: (outer.close(), close_done.set()))
+            closer.start()
+            self.assertFalse(close_done.wait(timeout=0.1))          # close() waits for RESTORE thread
+            allow_finish.set()
+            closer.join(timeout=5.0)
+            self.assertTrue(finished.is_set())
+            self.assertTrue(close_done.is_set())
+            self.assertEqual(saw_file, [True])                      # file still existed while RESTORE ran
+            self.assertEqual(os.listdir(self.dir), [])              # session file unlinked after RESTORE completed
+            self.assertEqual(self.e.held, [])
+        finally:
+            allow_finish.set()
+            sp.HEARTBEAT_S = orig_hb
 
 
 if __name__ == "__main__":
